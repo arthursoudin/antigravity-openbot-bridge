@@ -1,0 +1,10 @@
+.bridge-runtime/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.old
+*.part
+.env
+.env.*
+node_modules/
