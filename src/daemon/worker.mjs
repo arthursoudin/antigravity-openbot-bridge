@@ -475,9 +475,13 @@ if (isDirectRun) {
   const args = process.argv.slice(2);
   const portIdx = args.indexOf("--port");
   const port = portIdx !== -1 ? Number(args[portIdx + 1]) : undefined;
+  const rtIdx = args.indexOf("--runtime-dir");
+  const runtimeDir = rtIdx !== -1 ? args[rtIdx + 1] : undefined;
+  const autoIdx = args.indexOf("--automation-dir");
+  const automationDir = autoIdx !== -1 ? args[autoIdx + 1] : undefined;
   const studyMode = !args.includes("--no-study-mode");
 
-  startBridgeWorker({ port, studyMode })
+  startBridgeWorker({ port, runtimeDir, automationDir, studyMode })
     .then((handle) => {
       const onSig = () => {
         handle.shutdown().finally(() => process.exit(0));

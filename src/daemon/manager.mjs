@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -81,25 +81,56 @@ export async function startDaemon(options = {}) {
   if (options.studyMode === false) {
     args.push("--no-study-mode");
   }
+  if (runtimeDir) {
+    args.push("--runtime-dir", runtimeDir);
+  }
+  if (options.automationDir) {
+    args.push("--automation-dir", options.automationDir);
+  }
 
-  const env = {
-    ...process.env,
-    AG_BRIDGE_RUNTIME_DIR: runtimeDir,
-    ...(options.automationDir ? { OPENBOT_AUTOMATION_DIR: options.automationDir } : {}),
-  };
+  let launchedPid = null;
+  if (process.platform === "win32" && !process.env.NODE_TEST_CONTEXT) {
+    const quote = (v) => `"${String(v).replace(/"/g, '\\"')}"`;
+    const cmdLine = [process.execPath, ...args].map(quote).join(" ");
+    const escapedCmd = cmdLine.replace(/'/g, "''");
+    const psScript = [
+      "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
+      "$startup.ShowWindow = 0",
+      `$res = Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList @('${escapedCmd}', $null, $startup)`,
+      'Write-Output "$($res.ReturnValue):$($res.ProcessId)"',
+    ].join("; ");
 
-  const child = spawn(process.execPath, args, {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env,
-  });
-  child.unref();
+    const wmi = spawnSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+      { encoding: "utf8", windowsHide: true },
+    );
+    const match = /^0:(\d+)/m.exec((wmi.stdout || "").trim());
+    if (wmi.status === 0 && match) {
+      launchedPid = Number(match[1]);
+    }
+  }
+
+  if (!launchedPid) {
+    const env = {
+      ...process.env,
+      AG_BRIDGE_RUNTIME_DIR: runtimeDir,
+      ...(options.automationDir ? { OPENBOT_AUTOMATION_DIR: options.automationDir } : {}),
+    };
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env,
+    });
+    child.unref();
+    launchedPid = child.pid;
+  }
 
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     const state = readDaemonState(statePath);
-    if (state?.url && state.pid === child.pid) {
+    if (state?.url && state.pid === launchedPid) {
       const health = await probeHealth(state.url);
       if (health) {
         return {
