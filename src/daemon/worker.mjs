@@ -9,6 +9,8 @@ import {
 } from "node:fs";
 import http from "node:http";
 import { dirname, join } from "node:path";
+import { AntigravityClient } from "../antigravity/client.mjs";
+import { QuestionRouter } from "../antigravity/question-router.mjs";
 import { AutopilotEngine } from "../autonomous/autopilot.mjs";
 import { BridgeStore } from "../bus/store.mjs";
 import { resolveBridgeConfig } from "../config.mjs";
@@ -24,6 +26,21 @@ const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const MAX_BODY_BYTES = 32 * 1024;
 const ACTIVE_POLL_MS = 2000;
 const IDLE_POLL_MS = 15000;
+const POLL_GRACE_RECHECK_MS = 16000;
+
+/** Strip internal fields before returning a question to OpenBot scripts. @param {any} q */
+function publicQuestion(q) {
+  if (!q) return null;
+  return {
+    id: q.id,
+    from: q.from_agent,
+    status: q.status,
+    answer: q.answer || null,
+    antigravityConversationId: q.antigravity_conversation_id || null,
+    error: q.error || null,
+    deduplicated: Boolean(q.deduplicated),
+  };
+}
 
 function appendLog(logPath, line) {
   try {
@@ -91,6 +108,8 @@ export async function startBridgeWorker(options = {}) {
   const optimizer = new BridgeOptimizer(store);
   const orchestrator = new ConversationOrchestrator({ client, store, optimizer });
   const autopilot = new AutopilotEngine({ orchestrator, client, store });
+  const antigravity = new AntigravityClient({ runtimeDir });
+  const questions = new QuestionRouter({ store, antigravity, openbot: client });
 
   const token = randomBytes(24).toString("base64url");
   const studyMode = options.studyMode ?? true;
@@ -114,8 +133,13 @@ export async function startBridgeWorker(options = {}) {
     let didWork = false;
 
     try {
+      try {
+        if ((await questions.tick()) > 0) didWork = true;
+      } catch (err) {
+        appendLog(logPath, `Erro nas perguntas: ${err?.message || err}`);
+      }
       const due = store.listDueTasks(Date.now(), 20);
-      if (due.length === 0) return false;
+      if (due.length === 0) return didWork;
 
       // Check OpenBot availability quietly before draining
       try {
@@ -271,7 +295,9 @@ export async function startBridgeWorker(options = {}) {
         appendLog(logPath, `Erro no loop: ${err?.message || err}`);
         return false;
       });
-      const pending = store.countActiveTasks();
+      const pending =
+        store.countActiveTasks() +
+        store.listQuestions({ statuses: ["pending", "waiting_antigravity", "answered"], limit: 1 }).length;
       scheduleNextTick(didWork || pending > 0 ? activePollMs : idlePollMs);
     }, delayMs);
     loopTimer.unref?.();
@@ -312,6 +338,38 @@ export async function startBridgeWorker(options = {}) {
         return sendJson(res, 201, item);
       }
 
+      // Open loopback endpoints so OpenBot agents can ask Antigravity questions and poll answers
+      if (req.method === "POST" && path === "/v1/ask") {
+        const body = await readJsonBody(req);
+        const q = await questions.ask({
+          fromAgent: String(body.from || body.fromAgent || "openbot-agent"),
+          question: String(body.question || ""),
+          context: body.context ? String(body.context) : "",
+        });
+        appendLog(logPath, `Pergunta ${q.id} de ${q.from_agent} (${q.status}).`);
+        scheduleNextTick(1000);
+        const waitSec = Math.max(0, Math.min(600, Number(body.waitSeconds || 0)));
+        if (waitSec > 0) {
+          const deadline = Date.now() + waitSec * 1000;
+          while (Date.now() < deadline && !shuttingDown) {
+            const cur = store.getQuestion(q.id);
+            if (cur && (cur.status === "answered" || cur.status === "delivered")) {
+              const picked = questions.pickup(q.id);
+              return sendJson(res, 200, publicQuestion(picked));
+            }
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+        }
+        return sendJson(res, 202, publicQuestion(store.getQuestion(q.id)));
+      }
+
+      const askMatch = /^\/v1\/ask\/(q-[0-9a-f-]{36})$/.exec(path);
+      if (req.method === "GET" && askMatch) {
+        const q = questions.pickup(askMatch[1]);
+        if (!q) return sendJson(res, 404, { error: "not found" });
+        return sendJson(res, 200, publicQuestion(q));
+      }
+
       if (!isAuthorized(req)) {
         return sendJson(res, 401, { error: "unauthorized" });
       }
@@ -324,6 +382,19 @@ export async function startBridgeWorker(options = {}) {
       if (req.method === "POST" && path === "/v1/inbox/ack") {
         const body = await readJsonBody(req);
         return sendJson(res, 200, { ok: store.ackInboxItem(String(body.id || "")) });
+      }
+
+      if (req.method === "POST" && path === "/v1/answer") {
+        const body = await readJsonBody(req);
+        const q = questions.reply(String(body.id || ""), String(body.answer || ""), {
+          answeredBy: body.answeredBy || "antigravity",
+        });
+        scheduleNextTick(POLL_GRACE_RECHECK_MS);
+        return sendJson(res, 200, publicQuestion(q));
+      }
+
+      if (req.method === "GET" && path === "/v1/questions") {
+        return sendJson(res, 200, { questions: store.listQuestions({ limit: 50 }) });
       }
 
       if (req.method === "GET" && path === "/v1/queue") {
@@ -463,6 +534,7 @@ export async function startBridgeWorker(options = {}) {
     ...statePayload,
     shutdown,
     processQueueTick,
+    questions,
   };
 }
 

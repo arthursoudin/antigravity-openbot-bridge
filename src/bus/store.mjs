@@ -99,6 +99,26 @@ CREATE TABLE IF NOT EXISTS autonomy_audit (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_autonomy_audit_created ON autonomy_audit(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS questions (
+  id TEXT PRIMARY KEY,
+  from_agent TEXT NOT NULL,
+  question TEXT NOT NULL,
+  context TEXT NOT NULL DEFAULT '',
+  question_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  antigravity_conversation_id TEXT,
+  answer TEXT,
+  answered_by TEXT,
+  delivered_via TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_questions_hash ON questions(question_hash, created_at);
 `;
 
 /**
@@ -595,6 +615,81 @@ export class BridgeStore {
         now,
       );
     return id;
+  }
+
+  /**
+   * Store a question sent by an OpenBot agent to Antigravity.
+   * @param {{ fromAgent: string, question: string, context?: string, questionHash: string }} input
+   */
+  createQuestion(input) {
+    const id = `q-${randomUUID()}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO questions (id, from_agent, question, context, question_hash, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(id, input.fromAgent, input.question, input.context || "", input.questionHash, now, now);
+    return this.getQuestion(id);
+  }
+
+  /** @param {string} id */
+  getQuestion(id) {
+    return this.db.prepare(`SELECT * FROM questions WHERE id = ?`).get(id) || null;
+  }
+
+  /** @param {string} hash @param {number} sinceMs */
+  findRecentQuestionByHash(hash, sinceMs) {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM questions WHERE question_hash = ? AND created_at >= ? AND status != 'failed' ORDER BY created_at DESC LIMIT 1`,
+        )
+        .get(hash, sinceMs) || null
+    );
+  }
+
+  /** @param {string} fromAgent @param {number} sinceMs */
+  countQuestionsSince(fromAgent, sinceMs) {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE from_agent = ? AND created_at >= ?`)
+      .get(fromAgent, sinceMs);
+    return Number(row?.cnt || 0);
+  }
+
+  /** @param {string} id @param {Record<string, unknown>} patch */
+  updateQuestion(id, patch) {
+    const allowed = [
+      "status",
+      "antigravity_conversation_id",
+      "answer",
+      "answered_by",
+      "delivered_via",
+      "attempts",
+      "error",
+      "answered_at",
+    ];
+    const keys = Object.keys(patch).filter((k) => allowed.includes(k));
+    if (keys.length === 0) return this.getQuestion(id);
+    const sets = keys.map((k) => `${k} = ?`).join(", ");
+    this.db
+      .prepare(`UPDATE questions SET ${sets}, updated_at = ? WHERE id = ?`)
+      .run(...keys.map((k) => patch[k] ?? null), Date.now(), id);
+    return this.getQuestion(id);
+  }
+
+  /** @param {{ statuses?: string[], limit?: number }} [options] */
+  listQuestions(options = {}) {
+    const limit = options.limit ?? 50;
+    if (options.statuses && options.statuses.length > 0) {
+      const ph = options.statuses.map(() => "?").join(", ");
+      return this.db
+        .prepare(`SELECT * FROM questions WHERE status IN (${ph}) ORDER BY created_at ASC LIMIT ?`)
+        .all(...options.statuses, limit);
+    }
+    return this.db
+      .prepare(`SELECT * FROM questions ORDER BY created_at DESC LIMIT ?`)
+      .all(limit);
   }
 
   /** @param {number} [limit] */

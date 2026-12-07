@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { AntigravityClient, linkAntigravityFromEnv } from "../src/antigravity/client.mjs";
+import { QuestionRouter } from "../src/antigravity/question-router.mjs";
 import { AutopilotEngine } from "../src/autonomous/autopilot.mjs";
 import { buildOpenBotImportZip, createCustomBotSpec } from "../src/bots/creator.mjs";
 import { buildStudyTeamPresets } from "../src/bots/presets.mjs";
@@ -37,6 +39,11 @@ Comandos:
   optimize <bot> [--clear-context] [--model <modelo>] [--effort low|medium|high]
   openbot-start [--wait 20000] [--json]
   audit [--limit 30] [--json]
+  antigravity link [--model flash|pro]   (rode em um terminal do Antigravity)
+  antigravity status [--json]
+  ask --from <bot> --question <texto> [--context <texto>] [--wait 240] [--json]
+  reply <id-da-pergunta> --text <resposta> | --file <arquivo>
+  questions [--json]
   daemon start [--study-mode] [--port 47831]
   daemon stop
   daemon status [--json]
@@ -354,6 +361,108 @@ async function main() {
         res.state === "queued_offline"
           ? `Autopilot enfileirado (tarefa ${res.taskId}) — sera executado automaticamente quando o OpenBot conectar.`
           : `Autopilot concluido (${res.stages.length} etapas):\n${res.digest}`,
+        asJson,
+      );
+      return;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (cmd === "antigravity") {
+    if (sub === "link") {
+      const res = linkAntigravityFromEnv({
+        runtimeDir: cfg.runtimeDir,
+        model: typeof flags.model === "string" ? flags.model : undefined,
+      });
+      const ag = new AntigravityClient({ runtimeDir: cfg.runtimeDir });
+      await ag.ping();
+      output(res, `Antigravity vinculado (${res.address}). Os bots do OpenBot ja podem enviar duvidas.`, asJson);
+      return;
+    }
+    if (sub === "status") {
+      const ag = new AntigravityClient({ runtimeDir: cfg.runtimeDir });
+      let reachable = false;
+      let error = null;
+      if (ag.isLinked()) {
+        try {
+          reachable = await ag.ping();
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+        }
+      }
+      const data = { linked: ag.isLinked(), reachable, error };
+      output(
+        data,
+        data.linked
+          ? reachable
+            ? "Antigravity vinculado e acessivel."
+            : `Antigravity vinculado, mas inacessivel: ${error}. Rode 'antigravity link' novamente.`
+          : "Antigravity nao vinculado. Rode 'ag-openbot antigravity link' em um terminal do Antigravity.",
+        asJson,
+      );
+      return;
+    }
+    throw new Error("Subcomando antigravity invalido. Use link ou status.");
+  }
+
+  if (cmd === "ask") {
+    const question = String(flags.question || "");
+    if (!question.trim()) throw new Error("Uso: ag-openbot ask --from <bot> --question <texto>");
+    const status = await getDaemonStatus({ runtimeDir: cfg.runtimeDir });
+    if (!status.running) throw new Error("Bridge Daemon parado. Rode 'ag-openbot daemon start'.");
+    const res = await fetch(`${status.url}/v1/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        from: String(flags.from || "openbot-agent"),
+        question,
+        context: typeof flags.context === "string" ? flags.context : "",
+        waitSeconds: flags.wait ? Number(flags.wait) : 0,
+      }),
+      signal: AbortSignal.timeout(((flags.wait ? Number(flags.wait) : 0) + 30) * 1000),
+    }).then((r) => r.json());
+    output(res, res.answer ? res.answer : `Pergunta ${res.id}: ${res.status}`, asJson);
+    return;
+  }
+
+  if (cmd === "reply") {
+    const id = sub;
+    if (!id) throw new Error("Uso: ag-openbot reply <id> --text <resposta>");
+    const text =
+      typeof flags.file === "string"
+        ? readFileSync(resolve(flags.file), "utf8")
+        : String(flags.text || "");
+    const store = new BridgeStore(cfg.dbPath);
+    try {
+      const router = new QuestionRouter({
+        store,
+        antigravity: new AntigravityClient({ runtimeDir: cfg.runtimeDir }),
+        openbot: client,
+      });
+      const q = router.reply(id, text, { answeredBy: "antigravity" });
+      output(
+        q,
+        q.alreadyAnswered
+          ? `Pergunta ${id} ja tinha sido respondida.`
+          : `Resposta registrada para ${id}. O daemon entrega ao bot "${q.from_agent}" no OpenBot.`,
+        asJson,
+      );
+      return;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (cmd === "questions") {
+    const store = new BridgeStore(cfg.dbPath);
+    try {
+      const items = store.listQuestions({ limit: 30 });
+      output(
+        { questions: items },
+        items.length
+          ? items.map((q) => `${q.id} | ${q.from_agent} | ${q.status} | ${q.question.slice(0, 80)}`).join("\n")
+          : "Nenhuma pergunta do OpenBot ainda.",
         asJson,
       );
       return;

@@ -34,6 +34,12 @@ Encaminhar pedido para outro bot via daemon em background:
 \`\`\`bash
 node scripts/ag-notify.mjs relay --to "<nome-do-bot>" --text "<mensagem>"
 \`\`\`
+
+Tirar uma duvida com o Antigravity (abre uma conversa no Antigravity e aguarda a resposta):
+
+\`\`\`bash
+node scripts/ag-notify.mjs ask --from "<seu-nome>" --question "<sua duvida>" --wait 180
+\`\`\`
 `;
 
   const agNotifyScript = `#!/usr/bin/env node
@@ -146,7 +152,35 @@ async function main() {
     return;
   }
 
-  console.error("Uso: ag-notify.mjs <inbox|relay> ...");
+  if (cmd === "ask") {
+    const from = String(args.from || "openbot-agent");
+    const question = String(args.question || "");
+    if (!question.trim()) {
+      console.error("Erro: --question e obrigatorio.");
+      process.exit(2);
+    }
+    const waitSeconds = args.wait ? Number(args.wait) : 180;
+    const res = await fetch(\`\${baseUrl}/v1/ask\`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        from,
+        question,
+        context: args.context ? String(args.context) : "",
+        waitSeconds,
+      }),
+      signal: AbortSignal.timeout((waitSeconds + 30) * 1000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      console.error(\`Falha HTTP \${res.status}: \${text}\`);
+      process.exit(1);
+    }
+    console.log(text);
+    return;
+  }
+
+  console.error("Uso: ag-notify.mjs <inbox|relay|ask> ...");
   process.exit(2);
 }
 
