@@ -155,4 +155,47 @@ describe("OpenBot -> Antigravity QuestionRouter", () => {
     const afterTick = await fetch(`${worker.url}/v1/ask/${askRes.id}`).then((r) => r.json());
     assert.equal(afterTick.status, "delivered");
   });
+
+  it("suporta targetChat=current sem abrir conversa nova no Antigravity", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ag-ob-qcur-"));
+    const runtimeDir = join(dir, "runtime");
+    const autoDir = join(dir, "automation");
+
+    const mockOpenBot = new MockOpenBotServer({ automationDir: autoDir });
+    await mockOpenBot.start();
+
+    const store = new BridgeStore(join(runtimeDir, "bridge.db"));
+    let createCalls = 0;
+    const agClient = new AntigravityClient({
+      runtimeDir,
+      link: { address: "127.0.0.1:1", csrfToken: "x" },
+    });
+    agClient.createConversation = async () => {
+      createCalls++;
+      return { id: "should-not-happen" };
+    };
+
+    cleanup.push(async () => {
+      store.close();
+      await mockOpenBot.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const obClient = new OpenBotClient({ automationDir: autoDir, appDataDir: dir });
+    const router = new QuestionRouter({ store, antigravity: agClient, openbot: obClient });
+
+    const q = await router.ask({
+      fromAgent: "Revisor e Otimizador",
+      question: "Posso otimizar este arquivo agora?",
+      targetChat: "current",
+    });
+
+    assert.equal(q.target_chat, "current");
+    assert.equal(q.status, "waiting_current_chat");
+    assert.equal(createCalls, 0);
+    assert.ok(store.listInbox({ unreadOnly: true }).some((i) => i.metadata?.questionId === q.id));
+
+    const answered = router.reply(q.id, "Sim, pode otimizar.");
+    assert.equal(answered.status, "answered");
+  });
 });

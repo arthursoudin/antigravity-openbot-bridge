@@ -34,6 +34,7 @@ function publicQuestion(q) {
   return {
     id: q.id,
     from: q.from_agent,
+    targetChat: q.target_chat || "new",
     status: q.status,
     answer: q.answer || null,
     antigravityConversationId: q.antigravity_conversation_id || null,
@@ -345,6 +346,7 @@ export async function startBridgeWorker(options = {}) {
           fromAgent: String(body.from || body.fromAgent || "openbot-agent"),
           question: String(body.question || ""),
           context: body.context ? String(body.context) : "",
+          targetChat: body.targetChat === "current" ? "current" : "new",
         });
         appendLog(logPath, `Pergunta ${q.id} de ${q.from_agent} (${q.status}).`);
         scheduleNextTick(1000);

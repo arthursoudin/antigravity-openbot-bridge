@@ -60,7 +60,7 @@ export class QuestionRouter {
 
   /**
    * Receive a question from an OpenBot agent.
-   * @param {{ fromAgent: string, question: string, context?: string }} input
+   * @param {{ fromAgent: string, question: string, context?: string, targetChat?: "new" | "current" }} input
    */
   async ask(input) {
     const fromAgent = String(input.fromAgent || "").trim() || "openbot-agent";
@@ -68,6 +68,7 @@ export class QuestionRouter {
     if (!question) throw new Error("question e obrigatoria.");
     if (question.length > 8000) throw new Error("question excede 8000 caracteres.");
     const context = String(input.context || "").slice(0, 12_000);
+    const targetChat = input.targetChat === "current" ? "current" : "new";
 
     const hash = QuestionRouter.hashQuestion(fromAgent, question);
     const dup = this.store.findRecentQuestionByHash(hash, Date.now() - DEDUPE_WINDOW_MS);
@@ -79,7 +80,17 @@ export class QuestionRouter {
       );
     }
 
-    const q = this.store.createQuestion({ fromAgent, question, context, questionHash: hash });
+    const q = this.store.createQuestion({ fromAgent, question, context, questionHash: hash, targetChat });
+    if (targetChat === "current") {
+      const updated = this.store.updateQuestion(q.id, { status: "waiting_current_chat" });
+      this.store.addInboxItem({
+        sender: fromAgent,
+        requiresUser: false,
+        content: `[Duvida no chat atual - ${q.id}] ${fromAgent}: ${question.slice(0, 300)}`,
+        metadata: { questionId: q.id, targetChat: "current" },
+      });
+      return updated;
+    }
     return await this.forward(q);
   }
 
@@ -164,6 +175,7 @@ export class QuestionRouter {
   async tick(now = Date.now()) {
     let work = 0;
     for (const q of this.store.listQuestions({ statuses: ["pending", "waiting_antigravity"], limit: 10 })) {
+      if (q.target_chat === "current") continue;
       if (!this.antigravity.isLinked()) break;
       await this.forward(q);
       work++;

@@ -35,10 +35,12 @@ Encaminhar pedido para outro bot via daemon em background:
 node scripts/ag-notify.mjs relay --to "<nome-do-bot>" --text "<mensagem>"
 \`\`\`
 
-Tirar uma duvida com o Antigravity (abre uma conversa no Antigravity e aguarda a resposta):
+Tirar uma duvida com o Antigravity:
+- \`--chat new\` (padrao): abre uma conversa nova no Antigravity com a duvida.
+- \`--chat current\`: deixa a duvida registrada para ser respondida no chat atual.
 
 \`\`\`bash
-node scripts/ag-notify.mjs ask --from "<seu-nome>" --question "<sua duvida>" --wait 180
+node scripts/ag-notify.mjs ask --from "<seu-nome>" --question "<sua duvida>" --chat new --wait 180
 \`\`\`
 `;
 
@@ -167,6 +169,7 @@ async function main() {
         from,
         question,
         context: args.context ? String(args.context) : "",
+        targetChat: args.chat === "current" ? "current" : "new",
         waitSeconds,
       }),
       signal: AbortSignal.timeout((waitSeconds + 30) * 1000),

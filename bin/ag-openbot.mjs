@@ -41,7 +41,7 @@ Comandos:
   audit [--limit 30] [--json]
   antigravity link [--model flash|pro]   (rode em um terminal do Antigravity)
   antigravity status [--json]
-  ask --from <bot> --question <texto> [--context <texto>] [--wait 240] [--json]
+  ask --from <bot> --question <texto> [--context <texto>] [--chat new|current] [--wait 240] [--json]
   reply <id-da-pergunta> --text <resposta> | --file <arquivo>
   questions [--json]
   daemon start [--study-mode] [--port 47831]
@@ -418,6 +418,7 @@ async function main() {
         from: String(flags.from || "openbot-agent"),
         question,
         context: typeof flags.context === "string" ? flags.context : "",
+        targetChat: flags.chat === "current" ? "current" : "new",
         waitSeconds: flags.wait ? Number(flags.wait) : 0,
       }),
       signal: AbortSignal.timeout(((flags.wait ? Number(flags.wait) : 0) + 30) * 1000),
@@ -461,7 +462,7 @@ async function main() {
       output(
         { questions: items },
         items.length
-          ? items.map((q) => `${q.id} | ${q.from_agent} | ${q.status} | ${q.question.slice(0, 80)}`).join("\n")
+          ? items.map((q) => `${q.id} | ${q.from_agent} | ${q.target_chat || "new"} | ${q.status} | ${q.question.slice(0, 80)}`).join("\n")
           : "Nenhuma pergunta do OpenBot ainda.",
         asJson,
       );

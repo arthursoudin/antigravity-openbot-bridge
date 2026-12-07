@@ -138,6 +138,11 @@ export class BridgeStore {
     }
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA_SQL);
+    try {
+      this.db.exec("ALTER TABLE questions ADD COLUMN target_chat TEXT NOT NULL DEFAULT 'new';");
+    } catch {
+      // Column already exists
+    }
   }
 
   close() {
@@ -619,17 +624,18 @@ export class BridgeStore {
 
   /**
    * Store a question sent by an OpenBot agent to Antigravity.
-   * @param {{ fromAgent: string, question: string, context?: string, questionHash: string }} input
+   * @param {{ fromAgent: string, question: string, context?: string, questionHash: string, targetChat?: "new" | "current" }} input
    */
   createQuestion(input) {
     const id = `q-${randomUUID()}`;
     const now = Date.now();
+    const targetChat = input.targetChat === "current" ? "current" : "new";
     this.db
       .prepare(
-        `INSERT INTO questions (id, from_agent, question, context, question_hash, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        `INSERT INTO questions (id, from_agent, question, context, question_hash, target_chat, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       )
-      .run(id, input.fromAgent, input.question, input.context || "", input.questionHash, now, now);
+      .run(id, input.fromAgent, input.question, input.context || "", input.questionHash, targetChat, now, now);
     return this.getQuestion(id);
   }
 
