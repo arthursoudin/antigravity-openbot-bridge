@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import http from "node:http";
 import { dirname, join } from "node:path";
+import { AutopilotEngine } from "../autonomous/autopilot.mjs";
 import { BridgeStore } from "../bus/store.mjs";
 import { resolveBridgeConfig } from "../config.mjs";
 import { ConversationOrchestrator } from "../conversation/orchestrator.mjs";
@@ -89,6 +90,7 @@ export async function startBridgeWorker(options = {}) {
   });
   const optimizer = new BridgeOptimizer(store);
   const orchestrator = new ConversationOrchestrator({ client, store, optimizer });
+  const autopilot = new AutopilotEngine({ orchestrator, client, store });
 
   const token = randomBytes(24).toString("base64url");
   const studyMode = options.studyMode ?? true;
@@ -226,6 +228,18 @@ export async function startBridgeWorker(options = {}) {
                 studyMode,
               });
               store.updateTask(task.id, "completed", { result: res });
+            } else if (task.kind === "autopilot") {
+              const res = await autopilot.runGoal({
+                goal: task.payload.goal,
+                context: task.payload.context || "",
+                maxRevisions: task.payload.maxRevisions ?? 1,
+                studyMode,
+                queueIfOffline: false,
+              });
+              store.updateTask(task.id, res.state === "completed" ? "completed" : "queued", {
+                result: res,
+              });
+              appendLog(logPath, `Autopilot ${task.id} finalizado (${res.state}).`);
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -355,6 +369,34 @@ export async function startBridgeWorker(options = {}) {
           initiatorContext: body.initiatorContext || "",
         });
         return sendJson(res, 200, result);
+      }
+
+      if (req.method === "POST" && path === "/v1/autopilot") {
+        const body = await readJsonBody(req);
+        const result = await autopilot.runGoal({
+          goal: String(body.goal || ""),
+          context: body.context || "",
+          maxRevisions: body.maxRevisions ?? 1,
+          autoLaunchOpenBot: Boolean(body.autoLaunchOpenBot),
+          studyMode: body.studyMode ?? studyMode,
+          queueIfOffline: body.queueIfOffline ?? true,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === "GET" && path === "/v1/virtual-bots") {
+        return sendJson(res, 200, { bots: orchestrator.virtualBots.listVirtualBots() });
+      }
+
+      if (req.method === "POST" && path === "/v1/virtual-bots") {
+        const body = await readJsonBody(req);
+        const bot = orchestrator.virtualBots.spawnVirtualBot(body);
+        return sendJson(res, 201, { bot });
+      }
+
+      if (req.method === "GET" && path === "/v1/audit") {
+        const limit = Number(parsed.searchParams.get("limit") || 50);
+        return sendJson(res, 200, { entries: store.listAutonomyAudit(limit) });
       }
 
       if (req.method === "POST" && path === "/v1/shutdown") {

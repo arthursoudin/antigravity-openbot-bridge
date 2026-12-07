@@ -1,9 +1,13 @@
+import { VirtualBotManager } from "../bots/virtual-bots.mjs";
+import { AutonomousResponder } from "../autonomous/auto-responder.mjs";
 import { OpenBotError } from "../openbot/client.mjs";
+import { ensureOpenBotRunning } from "../openbot/lifecycle.mjs";
 
 const CONSENSUS_MARKERS = ["[CONCLUIDO]", "[DONE]", "[FINALIZADO]"];
 
 /**
  * Orchestrates bidirectional conversations between Antigravity and OpenBot agents,
+ * dynamic zero-click Virtual Bots, safe autonomous prompt/approval resolution,
  * multi-bot dialogues, Study-Mode offline queuing, and async inbox messaging.
  */
 export class ConversationOrchestrator {
@@ -12,17 +16,43 @@ export class ConversationOrchestrator {
    *   client: import("../openbot/client.mjs").OpenBotClient,
    *   store: import("../bus/store.mjs").BridgeStore,
    *   optimizer: import("../optimization/optimizer.mjs").BridgeOptimizer,
+   *   virtualBots?: VirtualBotManager,
+   *   responder?: AutonomousResponder,
    * }} deps
    */
-  constructor({ client, store, optimizer }) {
+  constructor({ client, store, optimizer, virtualBots, responder }) {
     this.client = client;
     this.store = store;
     this.optimizer = optimizer;
+    this.virtualBots = virtualBots || new VirtualBotManager(store);
+    this.responder = responder || new AutonomousResponder({ client, store });
+    this.virtualBots.seedDefaultVirtualBots();
   }
 
   /**
-   * Send a chat message to an OpenBot agent with cache, rate-budgeting, auto-compaction,
-   * and automatic offline queuing when OpenBot is closed.
+   * Resolve a target bot either as a real OpenBot agent or as a SQLite Virtual Bot
+   * multiplexed onto an active host OpenBot agent.
+   * @param {string} agentRef
+   */
+  async #resolveTarget(agentRef) {
+    try {
+      const agent = await this.client.findAgent(agentRef);
+      return { agent, virtualBot: null };
+    } catch (error) {
+      if (error instanceof OpenBotError && error.code === "NOT_FOUND") {
+        const vbot = this.virtualBots.getVirtualBot(agentRef);
+        if (vbot) {
+          const { hostAgent } = await this.virtualBots.bindToHostAgent(vbot, this.client);
+          return { agent: hostAgent, virtualBot: vbot };
+        }
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Send a chat message to an OpenBot agent (or Virtual Bot) with cache, rate-budgeting,
+   * auto-compaction, safe autonomous prompt/approval handling, and offline queuing.
    *
    * @param {string} agentRef
    * @param {string} text
@@ -40,6 +70,8 @@ export class ConversationOrchestrator {
    *   isBackground?: boolean,
    *   queueIfOffline?: boolean,
    *   noBatch?: boolean,
+   *   autonomyPolicy?: "autonomous-safe" | "conservative" | "manual",
+   *   autoLaunchOpenBot?: boolean,
    * }} [options]
    */
   async chatWithBot(agentRef, text, options = {}) {
@@ -48,6 +80,7 @@ export class ConversationOrchestrator {
     const wait = options.wait ?? true;
     const queueIfOffline = options.queueIfOffline ?? true;
     const useCache = options.useCache ?? true;
+    const autonomyPolicy = options.autonomyPolicy || "autonomous-safe";
 
     let conv = options.conversationId
       ? this.store.getConversation(options.conversationId)
@@ -92,10 +125,19 @@ export class ConversationOrchestrator {
       }
     }
 
-    // 2. Check OpenBot reachability & resolve agent
-    let agent;
+    // 2. Optionally ensure OpenBot is running (minimized, zero focus) if requested
+    if (options.autoLaunchOpenBot) {
+      await ensureOpenBotRunning({
+        automationDir: this.client.automationDir,
+        appDataDir: this.client.appDataDir,
+        exePath: this.client.exePath,
+      });
+    }
+
+    // 3. Resolve OpenBot host agent or Virtual Bot
+    let resolved;
     try {
-      agent = await this.client.findAgent(agentRef);
+      resolved = await this.#resolveTarget(agentRef);
     } catch (error) {
       if (
         error instanceof OpenBotError &&
@@ -125,14 +167,17 @@ export class ConversationOrchestrator {
       throw error;
     }
 
-    // 3. Check sliding-window rate budget
+    const { agent, virtualBot } = resolved;
+    const displayName = virtualBot ? virtualBot.name : agent.name;
+
+    // 4. Check sliding-window rate budget
     const budget = this.optimizer.checkRateBudget(agent.id, {
       isBackground: Boolean(options.isBackground),
     });
     if (!budget.allowed) {
       const task = this.store.enqueueTask({
         kind: "chat",
-        targetAgent: agent.id,
+        targetAgent: agentRef,
         status: "queued",
         nextRunAt: budget.nextAvailableAt,
         payload: {
@@ -146,6 +191,7 @@ export class ConversationOrchestrator {
       return {
         conversationId: conv.id,
         agent,
+        virtualBot: virtualBot ? virtualBot.key : null,
         state: "rate_limited_queued",
         taskId: task.id,
         nextAvailableAt: budget.nextAvailableAt,
@@ -153,18 +199,22 @@ export class ConversationOrchestrator {
       };
     }
 
-    // 4. Compact conversation context automatically if over token budget
+    // 5. Compact conversation context automatically if over token budget
     const compaction = await this.optimizer.compactContextIfNeeded(
       conv.id,
       agent.id,
       this.client,
     );
-    const outgoingText =
+    let outgoingText =
       compaction.compacted && compaction.summary
         ? `[Contexto Resumido]:\n${compaction.summary}\n\n[Nova Mensagem]:\n${text}`
         : text;
 
-    // 5. Optional adaptive effort routing
+    if (virtualBot) {
+      outgoingText = this.virtualBots.wrapPrompt(virtualBot, outgoingText);
+    }
+
+    // 6. Optional adaptive effort routing
     if (options.effort || options.autoEffort) {
       const targetEffort =
         options.effort || this.optimizer.classifyTaskEffort(text);
@@ -177,30 +227,40 @@ export class ConversationOrchestrator {
       }
     }
 
-    // 6. Send message & record turn
+    // 7. Send message & record turn
     this.store.appendMessage({
       conversationId: conv.id,
       direction: "ag_to_openbot",
       sender,
-      recipient: agent.name,
+      recipient: displayName,
       content: text,
       status: "sent",
+      metadata: virtualBot ? { virtualBot: virtualBot.key, hostAgentId: agent.id } : {},
     });
 
     this.optimizer.consumeRateSlot(agent.id);
+
+    const onPending =
+      autonomyPolicy === "manual"
+        ? undefined
+        : async (targetAgent, pending) =>
+            await this.responder.handlePending(targetAgent, pending, {
+              policy: autonomyPolicy,
+            });
 
     const delivery = await this.client.sendMessage(agent.id, outgoingText, {
       wait,
       timeoutMs: options.timeoutMs ?? 300_000,
       pollMs: options.pollMs ?? 2000,
       studyMode,
+      onPending,
     });
 
     if (delivery.state === "completed" && delivery.answer) {
       this.store.appendMessage({
         conversationId: conv.id,
         direction: "openbot_to_ag",
-        sender: agent.name,
+        sender: displayName,
         recipient: sender,
         content: delivery.answer,
         deliveryId: delivery.deliveryId,
@@ -208,14 +268,14 @@ export class ConversationOrchestrator {
       });
       if (useCache) {
         this.optimizer.storeCache(
-          agent.id,
+          agentRef,
           text,
           delivery.answer,
           options.cacheTtlMs,
         );
-        if (agent.name !== agentRef) {
+        if (!virtualBot && agent.id !== agentRef) {
           this.optimizer.storeCache(
-            agentRef,
+            agent.id,
             text,
             delivery.answer,
             options.cacheTtlMs,
@@ -224,10 +284,10 @@ export class ConversationOrchestrator {
       }
     } else if (delivery.state === "needs-person") {
       this.store.addInboxItem({
-        sender: agent.name,
+        sender: displayName,
         conversationId: conv.id,
         requiresUser: true,
-        content: `O bot "${agent.name}" aguarda uma resposta ou aprovação no OpenBot (delivery ${delivery.deliveryId}).`,
+        content: `O bot "${displayName}" aguarda uma resposta ou aprovacao no OpenBot (delivery ${delivery.deliveryId}).`,
         metadata: {
           deliveryId: delivery.deliveryId,
           pending: delivery.pending,
@@ -238,13 +298,14 @@ export class ConversationOrchestrator {
     return {
       conversationId: conv.id,
       compacted: compaction.compacted,
+      virtualBot: virtualBot ? virtualBot.key : null,
       ...delivery,
     };
   }
 
   /**
    * Orchestrate a multi-round collaborative dialogue between Antigravity and 1..N OpenBot agents
-   * (or bot-to-bot), stopping early if `[CONCLUIDO]` / `[DONE]` is emitted or `needs-person` occurs.
+   * (or Virtual Bots), stopping early if `[CONCLUIDO]` / `[DONE]` is emitted or `needs-person` occurs.
    *
    * @param {{
    *   agents: string[],
@@ -254,6 +315,7 @@ export class ConversationOrchestrator {
    *   initiatorContext?: string,
    *   pollMs?: number,
    *   timeoutMs?: number,
+   *   autonomyPolicy?: "autonomous-safe" | "conservative" | "manual",
    * }} options
    */
   async runBotDialogue(options) {
@@ -295,14 +357,16 @@ export class ConversationOrchestrator {
           isBackground: true,
           queueIfOffline: false,
           noBatch: true,
+          autonomyPolicy: options.autonomyPolicy || "autonomous-safe",
           pollMs: options.pollMs ?? 1000,
           timeoutMs: options.timeoutMs ?? 120_000,
         });
 
         const reply = res.answer || "";
+        const speakerName = res.virtualBot ? target : (res.agent?.name || target);
         transcript.push({
           round,
-          speaker: res.agent?.name || target,
+          speaker: speakerName,
           state: res.state,
           content: reply,
         });
@@ -323,7 +387,7 @@ export class ConversationOrchestrator {
         }
 
         currentPrompt =
-          `[Rodada ${round} - Resposta de ${res.agent?.name || target} sobre "${options.topic}"]\n` +
+          `[Rodada ${round} - Resposta de ${speakerName} sobre "${options.topic}"]\n` +
           `${reply}\n\n` +
           `Revise, complemente ou refine a proposta de forma concisa. ` +
           `Se concordar que esta pronto para implementacao, encerre com [CONCLUIDO].`;

@@ -2,8 +2,10 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { AutopilotEngine } from "../src/autonomous/autopilot.mjs";
 import { buildOpenBotImportZip, createCustomBotSpec } from "../src/bots/creator.mjs";
 import { buildStudyTeamPresets } from "../src/bots/presets.mjs";
+import { VirtualBotManager } from "../src/bots/virtual-bots.mjs";
 import { BridgeStore } from "../src/bus/store.mjs";
 import { resolveBridgeConfig } from "../src/config.mjs";
 import { ConversationOrchestrator } from "../src/conversation/orchestrator.mjs";
@@ -14,6 +16,7 @@ import {
   stopDaemon,
 } from "../src/daemon/manager.mjs";
 import { OpenBotClient } from "../src/openbot/client.mjs";
+import { ensureOpenBotRunning } from "../src/openbot/lifecycle.mjs";
 import { BridgeOptimizer } from "../src/optimization/optimizer.mjs";
 
 const HELP = `Uso: ag-openbot <comando> [opcoes]
@@ -21,14 +24,19 @@ const HELP = `Uso: ag-openbot <comando> [opcoes]
 Comandos:
   status [--json]
   agents [--json]
-  chat <bot> <mensagem> [--no-wait] [--no-cache] [--effort low|medium|high] [--json]
+  chat <bot> <mensagem> [--no-wait] [--no-cache] [--effort low|medium|high] [--auto-launch] [--json]
   dialogue --agents <bot1,bot2> --topic <texto> [--rounds 2] [--json]
+  autopilot --goal <texto> [--context <texto>] [--revisions 1] [--auto-launch] [--json]
   inbox list [--unread] [--json]
   inbox post --from <nome> --text <mensagem> [--requires-user]
   inbox ack <id>
+  bot spawn --name <nome> --persona <descricao> [--key <chave>] [--effort low|medium|high] [--model <m>] [--json]
+  bot list-virtual [--json]
   bot create --name <nome> --persona <descricao> [--key <chave>] [--title <titulo>] [--out <arquivo.zip>]
   bot build-team [--out ./dist/openbot-study-team.zip]
   optimize <bot> [--clear-context] [--model <modelo>] [--effort low|medium|high]
+  openbot-start [--wait 20000] [--json]
+  audit [--limit 30] [--json]
   daemon start [--study-mode] [--port 47831]
   daemon stop
   daemon status [--json]
@@ -138,6 +146,7 @@ async function main() {
         wait: !flags["no-wait"],
         useCache: !flags["no-cache"],
         effort: typeof flags.effort === "string" ? flags.effort : undefined,
+        autoLaunchOpenBot: Boolean(flags["auto-launch"]),
         studyMode: true,
       });
       output(
@@ -274,7 +283,113 @@ async function main() {
       return;
     }
 
-    throw new Error("Subcomando bot invalido. Use build-team ou create.");
+    if (sub === "spawn") {
+      const name = String(flags.name || "");
+      const persona = String(flags.persona || "");
+      if (!name || !persona) {
+        throw new Error("Uso: ag-openbot bot spawn --name <nome> --persona <texto>");
+      }
+      const store = new BridgeStore(cfg.dbPath);
+      try {
+        const vb = new VirtualBotManager(store);
+        const bot = vb.spawnVirtualBot({
+          key: typeof flags.key === "string" ? flags.key : undefined,
+          name,
+          title: typeof flags.title === "string" ? flags.title : "",
+          persona,
+          memories: flags.memory ? [String(flags.memory)] : [],
+          preferredModel: typeof flags.model === "string" ? flags.model : undefined,
+          preferredEffort: typeof flags.effort === "string" ? flags.effort : undefined,
+        });
+        output(
+          { bot },
+          `Bot virtual "${bot.name}" (${bot.key}) criado instantaneamente — zero cliques necessarios.`,
+          asJson,
+        );
+        return;
+      } finally {
+        store.close();
+      }
+    }
+
+    if (sub === "list-virtual") {
+      const store = new BridgeStore(cfg.dbPath);
+      try {
+        const vb = new VirtualBotManager(store);
+        vb.seedDefaultVirtualBots();
+        const bots = vb.listVirtualBots();
+        output(
+          { bots },
+          bots.map((b) => `${b.key}\t${b.name}\t${b.title}`).join("\n"),
+          asJson,
+        );
+        return;
+      } finally {
+        store.close();
+      }
+    }
+
+    throw new Error("Subcomando bot invalido. Use spawn, list-virtual, build-team ou create.");
+  }
+
+  if (cmd === "autopilot") {
+    const goal = String(flags.goal || "");
+    if (!goal) {
+      throw new Error("Uso: ag-openbot autopilot --goal <texto> [--context <texto>]");
+    }
+    const store = new BridgeStore(cfg.dbPath);
+    try {
+      const optimizer = new BridgeOptimizer(store);
+      const orchestrator = new ConversationOrchestrator({ client, store, optimizer });
+      const autopilot = new AutopilotEngine({ orchestrator, client, store });
+      const res = await autopilot.runGoal({
+        goal,
+        context: typeof flags.context === "string" ? flags.context : "",
+        maxRevisions: flags.revisions ? Number(flags.revisions) : 1,
+        autoLaunchOpenBot: Boolean(flags["auto-launch"]),
+        studyMode: true,
+      });
+      output(
+        res,
+        res.state === "queued_offline"
+          ? `Autopilot enfileirado (tarefa ${res.taskId}) — sera executado automaticamente quando o OpenBot conectar.`
+          : `Autopilot concluido (${res.stages.length} etapas):\n${res.digest}`,
+        asJson,
+      );
+      return;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (cmd === "openbot-start") {
+    const res = await ensureOpenBotRunning({
+      automationDir: cfg.openbotAutomationDir,
+      appDataDir: cfg.openbotAppDataDir,
+      exePath: cfg.openbotExePath,
+      waitMs: flags.wait ? Number(flags.wait) : 20_000,
+    });
+    output(res, res.hint, asJson);
+    return;
+  }
+
+  if (cmd === "audit") {
+    const store = new BridgeStore(cfg.dbPath);
+    try {
+      const entries = store.listAutonomyAudit(flags.limit ? Number(flags.limit) : 30);
+      output(
+        { entries },
+        entries.length
+          ? entries
+              .map((e) => `${new Date(e.created_at).toISOString()} | ${e.action_kind} | ${e.agent_id}`)
+              .join("\n")
+          : "Nenhuma acao autonoma registrada ainda.",
+        asJson,
+      );
+      return;
+    } finally {
+      store.close();
+    }
   }
 
   if (cmd === "optimize") {

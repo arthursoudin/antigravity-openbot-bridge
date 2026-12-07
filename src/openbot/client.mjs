@@ -237,6 +237,7 @@ export class OpenBotClient {
    *   timeoutMs?: number,
    *   pollMs?: number,
    *   studyMode?: boolean,
+   *   onPending?: (agent: { id: string, name: string }, pending: any) => Promise<{ handled: boolean }>,
    * }} [options]
    */
   async sendMessage(agentRef, text, options = {}) {
@@ -273,6 +274,7 @@ export class OpenBotClient {
       pollMs: options.pollMs ?? 2000,
       studyMode: options.studyMode ?? true,
       messageId: receipt.messageId,
+      onPending: options.onPending,
     });
   }
 
@@ -280,7 +282,7 @@ export class OpenBotClient {
    * Poll delivery status until completion, needs-person, or timeout.
    * @param {{ id: string, name: string }} agent
    * @param {string} deliveryId
-   * @param {{ timeoutMs?: number, pollMs?: number, studyMode?: boolean, messageId?: string }} [options]
+   * @param {{ timeoutMs?: number, pollMs?: number, studyMode?: boolean, messageId?: string, onPending?: (agent: { id: string, name: string }, pending: any) => Promise<{ handled: boolean }> }} [options]
    */
   async waitForDelivery(agent, deliveryId, options = {}) {
     const timeoutMs = options.timeoutMs ?? 300_000;
@@ -307,15 +309,24 @@ export class OpenBotClient {
             (pending.prompts?.length || 0) +
             (pending.approvals?.length || 0) +
             (pending.browserTakeovers?.length || 0);
-          if (waiting > 0 && studyMode) {
-            return {
-              agent,
-              messageId: options.messageId ?? null,
-              deliveryId,
-              ...lastDelivery,
-              state: "needs-person",
-              pending,
-            };
+          if (waiting > 0) {
+            if (options.onPending) {
+              const outcome = await options.onPending(agent, pending);
+              if (outcome?.handled) {
+                await sleep(Math.min(200, Math.max(10, deadline - Date.now())));
+                continue;
+              }
+            }
+            if (studyMode) {
+              return {
+                agent,
+                messageId: options.messageId ?? null,
+                deliveryId,
+                ...lastDelivery,
+                state: "needs-person",
+                pending,
+              };
+            }
           }
         }
       } catch (error) {
@@ -367,7 +378,7 @@ export class OpenBotClient {
     );
   }
 
-  /** @param {string} agentRef @param {string} requestId @param {"allow"|"deny"|"once"|"always"|string} decision */
+  /** @param {string} agentRef @param {string} requestId @param {"accept"|"decline"} decision */
   async respondApproval(agentRef, requestId, decision) {
     const agent = await this.findAgent(agentRef);
     return await this.request(

@@ -99,10 +99,11 @@ describe("Conversation Orchestrator & OpenBotClient", () => {
     assert.equal(dlg.stoppedReason, "consensus");
     assert.equal(dlg.turns.length, 2);
 
-    // Also test Study-Mode non-blocking needs-person handling
+    // Also test Study-Mode non-blocking needs-person handling under manual policy
     mock.onMessage = () => ({ needsPerson: true });
     const blocked = await orchestrator.chatWithBot("Arquiteto Co-Dev", "Perguntar ao usuario", {
       pollMs: 20,
+      autonomyPolicy: "manual",
     });
     assert.equal(blocked.state, "needs-person");
     const inbox = store.listInbox({ unreadOnly: true });

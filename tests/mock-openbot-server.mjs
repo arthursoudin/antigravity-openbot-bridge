@@ -239,19 +239,29 @@ export class MockOpenBotServer {
       const messageId = `msg-${randomUUID()}`;
       const custom = this.onMessage ? this.onMessage(agent, body.text, count) : null;
 
-      if (custom && custom.needsPerson) {
-        this.pendingByAgent.set(agentId, {
-          prompts: [{ id: "prompt-1", header: "Confirmar", question: "Aprovar?", options: [] }],
+      if (custom && (custom.needsPerson || custom.pending)) {
+        const pendingObj = custom.pending || {
+          prompts: [
+            {
+              requestId: "prompt-1",
+              requiresOpenBot: Boolean(custom.requiresOpenBot),
+              questions: [
+                { id: "q1", header: "Confirmar", question: "Aprovar?", options: [] },
+              ],
+            },
+          ],
           approvals: [],
           browserTakeovers: [],
-        });
+        };
+        this.pendingByAgent.set(agentId, pendingObj);
         this.deliveries.set(deliveryId, {
           id: deliveryId,
           recipientAgentId: agentId,
           status: "running",
           turnId: `turn-${randomUUID()}`,
           error: null,
-          answer: null,
+          answer: custom.finalAnswer || `[${agent.name}] Resolvido apos atencao`,
+          _pendingCompletion: true,
         });
       } else {
         this.deliveries.set(deliveryId, {
@@ -272,12 +282,46 @@ export class MockOpenBotServer {
       });
     }
 
-    if (route.startsWith("prompts/") || route.startsWith("approvals/")) {
+    if (route.startsWith("prompts/")) {
+      if (!body || typeof body.answers !== "object" || Array.isArray(body.answers)) {
+        return send(400, { error: "answers is required." });
+      }
+      for (const val of Object.values(body.answers)) {
+        if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) {
+          return send(400, { error: "A prompt answer is invalid." });
+        }
+      }
       this.pendingByAgent.set(agentId, {
         prompts: [],
         approvals: [],
         browserTakeovers: [],
       });
+      for (const d of this.deliveries.values()) {
+        if (d.recipientAgentId === agentId && d._pendingCompletion) {
+          d.status = "completed";
+          d._pendingCompletion = false;
+        }
+      }
+      this.lastPromptAnswer = { agentId, requestId: reqId, answers: body.answers };
+      return send(200, { ok: true });
+    }
+
+    if (route.startsWith("approvals/")) {
+      if (body.decision !== "accept" && body.decision !== "decline") {
+        return send(400, { error: "approval decision is invalid." });
+      }
+      this.pendingByAgent.set(agentId, {
+        prompts: [],
+        approvals: [],
+        browserTakeovers: [],
+      });
+      for (const d of this.deliveries.values()) {
+        if (d.recipientAgentId === agentId && d._pendingCompletion) {
+          d.status = body.decision === "accept" ? "completed" : "cancelled";
+          d._pendingCompletion = false;
+        }
+      }
+      this.lastApprovalDecision = { agentId, requestId: reqId, decision: body.decision };
       return send(200, { ok: true });
     }
 

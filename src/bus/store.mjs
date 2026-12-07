@@ -76,6 +76,29 @@ CREATE TABLE IF NOT EXISTS response_cache (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_response_cache_exp ON response_cache(expires_at);
+
+CREATE TABLE IF NOT EXISTS virtual_bots (
+  key TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  persona TEXT NOT NULL,
+  memories_json TEXT NOT NULL DEFAULT '[]',
+  preferred_model TEXT,
+  preferred_effort TEXT,
+  host_agent_ref TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS autonomy_audit (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  action_kind TEXT NOT NULL,
+  request_id TEXT,
+  decision_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_autonomy_audit_created ON autonomy_audit(created_at DESC);
 `;
 
 /**
@@ -302,7 +325,7 @@ export class BridgeStore {
   /**
    * Enqueue a background task.
    * @param {{
-   *   kind: "chat" | "routine" | "dialogue",
+   *   kind: "chat" | "routine" | "dialogue" | "autopilot",
    *   targetAgent: string,
    *   payload: Record<string, unknown>,
    *   priority?: number,
@@ -467,5 +490,121 @@ export class BridgeStore {
       )
       .run(cacheKey, agentId, answer, now, now + ttlMs);
     this.db.prepare(`DELETE FROM response_cache WHERE expires_at <= ?`).run(now);
+  }
+
+  /**
+   * Create or update a virtual bot persona stored in SQLite.
+   * @param {{
+   *   key: string,
+   *   name: string,
+   *   title?: string,
+   *   persona: string,
+   *   memories?: string[],
+   *   preferredModel?: string | null,
+   *   preferredEffort?: string | null,
+   *   hostAgentRef?: string | null,
+   * }} spec
+   */
+  upsertVirtualBot(spec) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO virtual_bots (key, name, title, persona, memories_json, preferred_model, preferred_effort, host_agent_ref, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           name = excluded.name,
+           title = excluded.title,
+           persona = excluded.persona,
+           memories_json = excluded.memories_json,
+           preferred_model = excluded.preferred_model,
+           preferred_effort = excluded.preferred_effort,
+           host_agent_ref = excluded.host_agent_ref,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        spec.key,
+        spec.name,
+        spec.title || "",
+        spec.persona,
+        JSON.stringify(spec.memories || []),
+        spec.preferredModel ?? null,
+        spec.preferredEffort ?? null,
+        spec.hostAgentRef ?? null,
+        now,
+        now,
+      );
+    return this.getVirtualBot(spec.key);
+  }
+
+  /** @param {string} keyOrName */
+  getVirtualBot(keyOrName) {
+    const needle = String(keyOrName || "").trim();
+    if (!needle) return null;
+    const row =
+      this.db.prepare(`SELECT * FROM virtual_bots WHERE key = ?`).get(needle) ||
+      this.db
+        .prepare(`SELECT * FROM virtual_bots WHERE lower(name) = lower(?)`)
+        .get(needle);
+    if (!row) return null;
+    return {
+      ...row,
+      memories: JSON.parse(row.memories_json || "[]"),
+      preferredModel: row.preferred_model,
+      preferredEffort: row.preferred_effort,
+      hostAgentRef: row.host_agent_ref,
+    };
+  }
+
+  listVirtualBots() {
+    return this.db
+      .prepare(`SELECT * FROM virtual_bots ORDER BY created_at ASC`)
+      .all()
+      .map((row) => ({
+        ...row,
+        memories: JSON.parse(row.memories_json || "[]"),
+        preferredModel: row.preferred_model,
+        preferredEffort: row.preferred_effort,
+        hostAgentRef: row.host_agent_ref,
+      }));
+  }
+
+  /** @param {string} key */
+  deleteVirtualBot(key) {
+    const res = this.db.prepare(`DELETE FROM virtual_bots WHERE key = ?`).run(key);
+    return res.changes > 0;
+  }
+
+  /**
+   * Record an autonomous decision (prompt answer, approval, virtual bot switch, auto-launch).
+   * @param {{ agentId: string, actionKind: string, requestId?: string | null, decision: unknown }} entry
+   */
+  recordAutonomyAudit(entry) {
+    const id = `audit-${randomUUID()}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO autonomy_audit (id, agent_id, action_kind, request_id, decision_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        entry.agentId,
+        entry.actionKind,
+        entry.requestId ?? null,
+        JSON.stringify(entry.decision ?? {}),
+        now,
+      );
+    return id;
+  }
+
+  /** @param {number} [limit] */
+  listAutonomyAudit(limit = 50) {
+    return this.db
+      .prepare(`SELECT * FROM autonomy_audit ORDER BY created_at DESC LIMIT ?`)
+      .all(limit)
+      .map((row) => ({
+        ...row,
+        decision: JSON.parse(row.decision_json || "{}"),
+      }));
   }
 }

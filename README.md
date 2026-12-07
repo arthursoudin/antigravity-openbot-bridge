@@ -1,39 +1,39 @@
-# Antigravity ↔ OpenBot Bridge
+# Antigravity ↔ OpenBot Bridge (v2.0 Autônomo)
 
-Ponte bidirecional, criador de bots, otimizador e daemon silencioso (**Modo Estudo**) para que o **Antigravity** e o **OpenBot** do seu computador trabalhem e conversem juntos em segundo plano sem atrapalhar você enquanto estuda.
-
----
-
-## O que este projeto resolve
-
-1. **Criação de Bots (`src/bots/`)**: Gera pacotes `.zip` válidos no formato oficial `openbot-agent-import` v1 (com manifesto `openbot-import.json`, `SOUL.md`, memórias, rotinas e a skill embutida `antigravity-bridge`).
-   - Já inclui o pacote pronto [**`dist/openbot-study-team.zip`**](./dist/openbot-study-team.zip) com 3 bots pré-configurados:
-     - **Arquiteto Co-Dev**: planeja módulos, escreve código e coordena tarefas técnicas com o Antigravity.
-     - **Revisor e Otimizador**: revisa qualidade, segurança, consumo de RAM/CPU e sugere testes.
-     - **Resumo Silencioso**: compila resumos curtos em português para quando você fizer uma pausa nos estudos.
-2. **Conversa Bidirecional e Multi-Bot (`src/conversation/`, `src/openbot/`, `src/mcp/`)**:
-   - **Antigravity → OpenBot**: via HTTP API oficial (`AutomationServer`), com descoberta dinâmica de porta/token em `%APPDATA%\OpenBot\automation`, recuperação automática após reinicialização e suporte a rotinas e diálogos multi-rodada com parada por consenso (`[CONCLUIDO]`).
-   - **OpenBot → Antigravity**: cada bot criado recebe a skill `antigravity-bridge` (`scripts/ag-notify.mjs`), permitindo enviar resultados assíncronos ou pedidos para outro bot via `POST /v1/inbox` e `POST /v1/queue`.
-   - **Servidor MCP (`src/mcp/server.mjs`)**: expõe ferramentas nativas (`openbot_status`, `openbot_list_agents`, `openbot_chat`, `openbot_dialogue`, `openbot_create_bot`, `openbot_inbox_read`, `openbot_optimize_agent`) via `stdio`.
-3. **Otimização (`src/optimization/optimizer.mjs`)**:
-   - Controle de rate-limit em janela deslizante de 1h (respeita o limite de 30 execuções/hora do OpenBot e reserva slots para conversas ao vivo).
-   - **Batching** automático de mensagens pendentes para o mesmo bot em um único prompt numerado.
-   - **Cache TTL** com hash SHA-256 para evitar chamadas repetidas.
-   - **Compactação automática de contexto**: ao passar do limite de tokens, resume a conversa no SQLite e chama `/context/clear` no OpenBot.
-   - **Prioridade Eco (`BelowNormal`)** no sistema operacional para nunca roubar CPU dos seus aplicativos de estudo.
-4. **Modo Background / Estudo (`src/daemon/`)**:
-   - Zero dependências externas (Node.js 24 puro com `node:sqlite` em modo WAL).
-   - Processo destacado com `windowsHide: true` (nenhuma janela preta pisca na tela), consumo mínimo de RAM e polling adaptativo (`2s` ativo → `15s` ocioso).
-   - **Fila offline**: se o OpenBot estiver fechado, as mensagens ficam salvas no SQLite (`waiting_openbot`) e são entregues automaticamente assim que você abrir o OpenBot.
+Ponte bidirecional, **bots virtuais instantâneos**, **Autopilot multi-etapas**, **auto-resposta segura** e daemon silencioso (**Modo Estudo**) para que o **Antigravity** e o **OpenBot** do seu computador trabalhem e conversem juntos em segundo plano sem atrapalhar você enquanto estuda.
 
 ---
 
-## Como usar no OpenBot (Passo Único)
+## O que este projeto faz
 
-1. Abra o **OpenBot** no Windows.
-2. Vá em **Configurações do servidor → Importar → Hermes Agent** e selecione o arquivo `dist/openbot-study-team.zip` (ou outro pacote gerado com `ag-openbot bot create`).
-3. Em cada bot importado, ative **Permissões → Local scripts** para liberar a API local de automação.
-4. Nas preferências do OpenBot, ative **Manter rodando em segundo plano** (*Keep running in background*) para ele ficar quietinho na bandeja do sistema.
+1. **Autopilot de Ponta a Ponta (`src/autonomous/autopilot.mjs`)**:
+   - Recebe um único objetivo (`--goal`) e executa automaticamente:
+     `Planejar (Arquiteto Co-Dev)` → `Implementar` → `Revisar e Otimizar (Revisor e Otimizador)` → `Resumo Silencioso (Resumo Silencioso)`.
+   - Se o OpenBot estiver fechado, o pedido fica salvo na fila offline (`waiting_openbot`) e o daemon executa tudo assim que o OpenBot conectar.
+2. **Bots Virtuais Instantâneos — Zero Cliques (`src/bots/virtual-bots.mjs`)** & **Pacotes `.zip` (`src/bots/`)**:
+   - Com `ag-openbot bot spawn`, você cria novos bots na hora direto no SQLite (sem precisar exportar/importar `.zip` na interface). Eles são multiplexados dinamicamente sobre qualquer agente ativo do OpenBot com isolamento de contexto (`/context/clear`).
+   - Também gera pacotes `.zip` oficiais (`openbot-agent-import` v1), incluindo o time pronto [**`dist/openbot-study-team.zip`**](./dist/openbot-study-team.zip).
+3. **Auto-Resposta Segura (`src/autonomous/auto-responder.mjs`)**:
+   - Aprovações seguras (como rodar testes ou editar arquivos do projeto) e perguntas com opções recomendadas são respondidas automaticamente pela API oficial sem interromper seus estudos.
+   - Ações destrutivas (`rm -rf`, `format`, `git push --force`, `drop table`) ou pedidos envolvendo senhas/pagamentos são recusados/retidos e registrados na `inbox` com auditoria completa (`audit`).
+4. **Otimização (`src/optimization/optimizer.mjs`)**:
+   - Controle de rate-limit em janela deslizante de 1h (respeita o limite de 30 execuções/hora do OpenBot com reserva interativa).
+   - *Batching* automático de mensagens pendentes, cache SHA-256 com TTL, compactação automática de contexto (`/context/clear`) e prioridade `BelowNormal` no Windows.
+5. **Modo Background / Estudo (`src/daemon/`) & Inicialização Sem Foco (`src/openbot/lifecycle.mjs`)**:
+   - Zero dependências externas (Node.js 24 puro com `node:sqlite` WAL).
+   - Daemon destacado com `windowsHide: true` (nenhuma janela pisca na tela) e polling adaptativo (`2s` ativo → `15s` ocioso).
+   - Comando `openbot-start` inicia o `OpenBot.exe` minimizado sem roubar foco (`SW_SHOWMINNOACTIVE`).
+6. **Servidor MCP (`src/mcp/server.mjs`)**:
+   - Expõe `openbot_status`, `openbot_list_agents`, `openbot_chat`, `openbot_dialogue`, `openbot_autopilot`, `openbot_spawn_virtual_bot`, `openbot_create_bot`, `openbot_inbox_read`, `openbot_optimize_agent`, `openbot_autonomy_audit` e `openbot_ensure_running` via `stdio`.
+
+---
+
+## Configuração Única no OpenBot (1 clique para todos os bots)
+
+Por segurança do próprio OpenBot, a permissão **Local scripts** precisa ser liberada por você uma única vez:
+
+1. No OpenBot, vá em **Configurações do servidor → Padrões dos agentes** e ative **Local scripts** (e **Manter rodando em segundo plano** nas preferências do app).
+2. A partir daí, **todos os agentes atuais e futuros** herdam essa permissão automaticamente — e nossos Bots Virtuais + Autopilot assumem todo o resto sem nenhum clique adicional.
 
 ---
 
@@ -43,33 +43,32 @@ Ponte bidirecional, criador de bots, otimizador e daemon silencioso (**Modo Estu
 # Verificar status do OpenBot, daemon, fila e inbox
 node ./bin/ag-openbot.mjs status
 
-# Iniciar daemon silencioso no Modo Estudo (sem janelas, prioridade BelowNormal)
+# Executar Autopilot completo (Planejar -> Implementar -> Revisar -> Resumo Silencioso)
+node ./bin/ag-openbot.mjs autopilot --goal "Criar API REST com testes automatizados"
+
+# Criar bot virtual instantaneo (sem precisar importar .zip)
+node ./bin/ag-openbot.mjs bot spawn --name "Especialista Python" --persona "Escreva scripts Python rapidos e seguros" --effort high
+
+# Conversar com qualquer bot (real ou virtual)
+node ./bin/ag-openbot.mjs chat "Arquiteto Co-Dev" "Revise a arquitetura da fila"
+
+# Dialogo colaborativo entre bots
+node ./bin/ag-openbot.mjs dialogue --agents "Arquiteto Co-Dev,Revisor e Otimizador" --topic "Otimizar memoria" --rounds 2
+
+# Iniciar OpenBot minimizado sem roubar foco
+node ./bin/ag-openbot.mjs openbot-start
+
+# Ver auditoria de decisoes autonomas (prompts/aprovacoes)
+node ./bin/ag-openbot.mjs audit
+
+# Daemon silencioso em background (Modo Estudo)
 node ./bin/ag-openbot.mjs daemon start --study-mode
-
-# Parar daemon
 node ./bin/ag-openbot.mjs daemon stop
-
-# Conversar com um bot (enfileira automaticamente se o OpenBot estiver fechado)
-node ./bin/ag-openbot.mjs chat "Arquiteto Co-Dev" "Revise a arquitetura da API"
-
-# Iniciar dialogo colaborativo entre 2 bots
-node ./bin/ag-openbot.mjs dialogue --agents "Arquiteto Co-Dev,Revisor e Otimizador" --topic "Otimizar fila SQLite" --rounds 2
-
-# Criar um bot personalizado
-node ./bin/ag-openbot.mjs bot create --name "Bot Python" --persona "Especialista em scripts Python rapidos e limpos"
-
-# Reconstruir o pacote do time de estudo
-node ./bin/ag-openbot.mjs bot build-team --out ./dist/openbot-study-team.zip
-
-# Ler mensagens enviadas pelos bots para o Antigravity
-node ./bin/ag-openbot.mjs inbox list --unread
 ```
 
 ---
 
 ## Testes Automatizados
-
-O projeto possui suíte de testes 100% automatizada com mock completo da API do OpenBot (`tests/mock-openbot-server.mjs`):
 
 ```powershell
 npm test
@@ -79,17 +78,8 @@ npm test
 
 ## Publicar no GitHub
 
-Quando quiser enviar este repositório para sua conta do GitHub:
-
 ```powershell
-# Informe a URL do repositorio criado no GitHub (HTTPS ou SSH)
 .\scripts\publish-github.ps1 -RemoteUrl "https://github.com/SEU_USUARIO/antigravity-openbot-bridge.git"
-```
-
-Ou via CLI:
-
-```powershell
-node ./bin/ag-openbot.mjs github-publish --remote-url "https://github.com/SEU_USUARIO/antigravity-openbot-bridge.git"
 ```
 
 ---

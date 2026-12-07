@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { join } from "node:path";
+import { AutopilotEngine } from "../autonomous/autopilot.mjs";
 import { buildOpenBotImportZip, createCustomBotSpec } from "../bots/creator.mjs";
 import { buildStudyTeamPresets } from "../bots/presets.mjs";
 import { BridgeStore } from "../bus/store.mjs";
@@ -7,6 +8,7 @@ import { resolveBridgeConfig } from "../config.mjs";
 import { ConversationOrchestrator } from "../conversation/orchestrator.mjs";
 import { getDaemonStatus } from "../daemon/manager.mjs";
 import { OpenBotClient } from "../openbot/client.mjs";
+import { ensureOpenBotRunning } from "../openbot/lifecycle.mjs";
 import { BridgeOptimizer } from "../optimization/optimizer.mjs";
 
 const TOOLS = [
@@ -102,6 +104,57 @@ const TOOLS = [
       required: ["agent"],
     },
   },
+  {
+    name: "openbot_autopilot",
+    description:
+      "Executa um objetivo de ponta a ponta de forma autonoma (Planejar -> Implementar -> Revisar/Otimizar -> Resumo Silencioso) ou enfileira automaticamente se o OpenBot estiver fechado.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string" },
+        context: { type: "string" },
+        maxRevisions: { type: "number", default: 1 },
+        autoLaunchOpenBot: { type: "boolean", default: false },
+      },
+      required: ["goal"],
+    },
+  },
+  {
+    name: "openbot_spawn_virtual_bot",
+    description:
+      "Cria um bot virtual instantaneo (zero cliques, sem precisar importar .zip) que roda sobre qualquer agente ativo do OpenBot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        persona: { type: "string" },
+        key: { type: "string" },
+        title: { type: "string" },
+        memories: { type: "array", items: { type: "string" } },
+        preferredModel: { type: "string" },
+        preferredEffort: { type: "string", enum: ["low", "medium", "high"] },
+      },
+      required: ["name", "persona"],
+    },
+  },
+  {
+    name: "openbot_autonomy_audit",
+    description:
+      "Lista as decisoes autonomas recentes (respostas de prompts, aprovacoes seguras aceitas/recusadas e trocas de bot virtual).",
+    inputSchema: {
+      type: "object",
+      properties: { limit: { type: "number", default: 30 } },
+    },
+  },
+  {
+    name: "openbot_ensure_running",
+    description:
+      "Inicia o OpenBot minimizado sem roubar foco (SW_SHOWMINNOACTIVE) caso esteja fechado e verifica se Local scripts esta pronto.",
+    inputSchema: {
+      type: "object",
+      properties: { waitMs: { type: "number", default: 20000 } },
+    },
+  },
 ];
 
 export function createMcpContext() {
@@ -114,7 +167,8 @@ export function createMcpContext() {
   });
   const optimizer = new BridgeOptimizer(store);
   const orchestrator = new ConversationOrchestrator({ client, store, optimizer });
-  return { cfg, store, client, optimizer, orchestrator };
+  const autopilot = new AutopilotEngine({ orchestrator, client, store });
+  return { cfg, store, client, optimizer, orchestrator, autopilot };
 }
 
 /**
@@ -269,6 +323,41 @@ async function executeTool(name, args, ctx) {
       actions.rateBudget = ctx.optimizer.checkRateBudget(agent.id);
       return { agent, ...actions };
     }
+
+    case "openbot_autopilot":
+      return await ctx.autopilot.runGoal({
+        goal: args.goal,
+        context: args.context || "",
+        maxRevisions: args.maxRevisions ?? 1,
+        autoLaunchOpenBot: Boolean(args.autoLaunchOpenBot),
+        studyMode: true,
+      });
+
+    case "openbot_spawn_virtual_bot":
+      return {
+        bot: ctx.orchestrator.virtualBots.spawnVirtualBot({
+          key: args.key,
+          name: args.name,
+          title: args.title,
+          persona: args.persona,
+          memories: args.memories || [],
+          preferredModel: args.preferredModel,
+          preferredEffort: args.preferredEffort,
+        }),
+      };
+
+    case "openbot_autonomy_audit":
+      return {
+        entries: ctx.store.listAutonomyAudit(args.limit ?? 30),
+      };
+
+    case "openbot_ensure_running":
+      return await ensureOpenBotRunning({
+        automationDir: ctx.cfg.openbotAutomationDir,
+        appDataDir: ctx.cfg.openbotAppDataDir,
+        exePath: ctx.cfg.openbotExePath,
+        waitMs: args.waitMs ?? 20_000,
+      });
 
     default:
       throw new Error(`Ferramenta MCP desconhecida: ${name}`);
